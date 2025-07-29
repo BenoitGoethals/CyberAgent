@@ -1,7 +1,10 @@
+import pickle
+from typing import List, Any
+
 import pika
 
-from typing import List, Any
-from agent.event_reader import EventData
+from hardware_model import SystemInfo
+from models import EventData
 
 
 class RabbitServerService:
@@ -17,13 +20,16 @@ class RabbitServerService:
     def __init__(self):
         self.connection = None
         self.channel = None
-        self.setup_connection()
 
     def setup_connection(self) -> None:
         """Sets up the connection to RabbitMQ."""
         credentials = pika.PlainCredentials(self.USERNAME, self.PASSWORD)
-        params = pika.ConnectionParameters(self.HOST, self.PORT, '/', credentials)
-        self.connection = pika.BlockingConnection(params)
+        parameters = pika.ConnectionParameters(
+            host=self.HOST,
+            port=self.PORT,
+            credentials=credentials
+        )
+        self.connection = pika.BlockingConnection(parameters)
         self.channel = self.connection.channel()
         self._declare_queues()
         print("Connection to RabbitMQ established.")
@@ -38,30 +44,75 @@ class RabbitServerService:
         return self._get_messages(self.QUEUE_LOGS)
 
     def get_event_data(self) -> List[EventData]:
-        """Fetch event data from the events queue, deserialize, and return EventData objects."""
-        raw_messages = self._get_messages(self.QUEUE_EVENTS)
-        return raw_messages
+        """Fetch event data from the events queue."""
+        return self._get_messages(self.QUEUE_EVENTS)
 
-    def get_hardware_info(self) -> List[Any]:
+    def get_hardware_info(self) -> List[SystemInfo]:
         """Fetch hardware info from the device info queue."""
-        return self._get_messages(self.QUEUE_DEVICE_INFO)
+        ret = self._get_messages(self.QUEUE_DEVICE_INFO)
+        print(ret)
+        return ret
 
     def _get_messages(self, queue_name: str) -> List[Any]:
-        """Fetches all messages from the specified RabbitMQ queue."""
+        """
+        Fetches all messages from the specified RabbitMQ queue.
+
+        Args:
+            queue_name: The name of the queue to fetch messages from
+
+        Returns:
+            List of deserialized messages
+        """
         messages = []
-        while True:
-            method_frame, properties, body = self.channel.basic_get(queue_name, auto_ack=True)
-            if method_frame is None:
-                break
-            messages.append(body)
+        
+        try:
+            while True:
+                method_frame, header_frame, body = self.channel.basic_get(
+                    queue=queue_name,
+                    auto_ack=False
+                )
+                
+                if method_frame is None:
+                    # No more messages in the queue
+                    break
+
+                try:
+                    # Deserialize the message body using pickle
+                    deserialized_data = pickle.loads(body)
+                    messages.append(deserialized_data)
+                    
+                    # Acknowledge the message
+                    self.channel.basic_ack(method_frame.delivery_tag)
+                except Exception as e:
+                    # Reject the message if we can't process it
+                    self.channel.basic_reject(method_frame.delivery_tag, requeue=False)
+                    print(f"Error processing message: {e}")
+
+        except Exception as e:
+            print(f"Error while getting messages: {e}")
+
         return messages
 
-
+    def close(self):
+        """Close the connection."""
+        if self.connection and not self.connection.is_closed:
+            self.connection.close()
 
 
 if __name__ == "__main__":
+    # Example usage
     rabbit_server_service = RabbitServerService()
-    print(rabbit_server_service.get_logs())
-    # Replace 'your_deserialize_fn' with actual deserialization function in your code
-    print(rabbit_server_service.get_event_data())
-    print(rabbit_server_service.get_hardware_info())
+    rabbit_server_service.setup_connection()
+    
+    try:
+        logs = rabbit_server_service.get_logs()
+        print(f"Logs: {logs}")
+        
+        # Uncomment to test other queues
+        events = rabbit_server_service.get_event_data()
+        print(f"Events: {events}")
+        
+        hardware_info = rabbit_server_service.get_hardware_info()
+        print(f"Hardware info: {hardware_info}")
+    finally:
+        rabbit_server_service.close()
